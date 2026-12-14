@@ -101,3 +101,52 @@ impl Timeline {
         }
     }
 }
+
+/// Position on a shared score ruler. A shorter attached mix ends before the score does.
+pub fn seek_seconds(x: f32, width: f32, span: f32) -> f32 {
+    if width <= 0. {
+        return 0.;
+    }
+    (x / width).clamp(0., 1.) * span
+}
+
+/// Choose whole-second labels with enough room at the current viewport width.
+pub fn ruler_step(seconds: f32, width: f32) -> u32 {
+    let minimum = seconds / (width / 76.).floor().max(1.);
+    [1, 2, 5, 10, 15, 20, 30, 60, 120, 300, 600, 900, 1800, 3600]
+        .into_iter()
+        .find(|&step| step as f32 >= minimum)
+        .unwrap_or_else(|| (minimum / 3600.).ceil() as u32 * 3600)
+}
+
+pub fn clock(seconds: f32) -> String {
+    let cs = (seconds * 100.).round() as u64;
+    format!("{:02}:{:02}.{:02}", cs / 6000, cs / 100 % 60, cs % 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ruler_position_clamps_and_scales_with_window() {
+        assert_eq!(seek_seconds(-4., 700., 205.), 0.);
+        assert_eq!(seek_seconds(350., 700., 205.), 102.5);
+        assert_eq!(seek_seconds(500., 1000., 205.), 102.5);
+        assert_eq!(seek_seconds(702., 700., 205.), 205.);
+        assert_eq!(seek_seconds(300., 0., 205.), 0.);
+    }
+
+    #[test]
+    fn ruler_uses_readable_intervals() {
+        assert_eq!(ruler_step(205.2, 875.), 20);
+        assert_eq!(ruler_step(205.2, 600.), 30);
+        assert_eq!(ruler_step(9.7, 875.), 1);
+    }
+
+    #[test]
+    fn clock_rounds_across_minutes() {
+        assert_eq!(clock(59.999), "01:00.00");
+        assert_eq!(clock(205.23), "03:25.23");
+    }
+}

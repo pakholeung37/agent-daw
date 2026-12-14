@@ -22,6 +22,19 @@ uv run --locked python tools/dev.py review --sf2 /path/to/bank.sf2
 cargo run --locked -p daw-viewer -- song.daw.json mix.wav
 ```
 
+### 在 Viewer 里定位试听
+
+附带 WAV 后，顶栏显示当前时间和音频总长，波形来自实际试听文件。点击波形、进度条、刻度尺或任意音轨的时间区域即可跳转。按住拖动时暂停声音并预览位置，松手后恢复拖动前的播放状态。只有工程文件时也能移动定位线。
+
+| 操作 | 快捷键 |
+| --- | --- |
+| 播放或暂停 | 空格 |
+| 后退或前进 5 秒 | ← / → |
+| 后退或前进 1 秒 | Shift + ← / → |
+| 停止并回到起点 | Home 或 Reset |
+
+审阅操作只影响本地播放位置。时间轴从零开始，附带的 WAV 应与工程起点对齐，单独导出的片段不会自动推断其工程偏移。
+
 ## 按段修改、试听和比较
 
 在仓库根目录用 `uv sync --locked` 安装开发依赖。单独使用 Python 包时，音频分析依赖可通过 `agent-daw[analysis]` 安装。常规编辑与渲染不会导入分析库。[迭代计划](docs/plans/iteration.md)列出了已覆盖的场景和后续验收条件。

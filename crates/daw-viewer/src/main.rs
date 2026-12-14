@@ -1,9 +1,11 @@
 extern crate gpui_kit as gpui;
 use anyhow::{Context as _, Result};
-use daw_viewer_core::Timeline;
+use daw_viewer_core::{Timeline, clock, ruler_step, seek_seconds};
 use gpui_kit::*;
-use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
-use std::{fs::File, io::BufReader, path::PathBuf};
+use std::{path::PathBuf, rc::Rc};
+mod transport;
+use transport::{Transport, waveform};
+const SIDEBAR: f32 = 205.;
 
 const COLORS: [u32; 6] = [0x70dfc0, 0xac9aff, 0xf2b67b, 0x69b6fa, 0xe98da6, 0xc3d77d];
 const MUTED: u32 = 0x939daa;
@@ -11,29 +13,229 @@ const EDGE: u32 = 0x30353f;
 
 struct Viewer {
     song: Timeline,
-    audio: Option<PathBuf>,
-    player: Option<(MixerDeviceSink, Player)>,
+    transport: Transport,
     error: Option<String>,
+    peaks: Rc<Vec<f32>>,
+    focus: FocusHandle,
+}
+
+#[derive(Clone, Copy)]
+enum Command {
+    Reset,
+    Toggle,
+    Jump(f32),
 }
 
 impl Viewer {
-    fn play(&mut self) -> Result<()> {
-        if let Some((_, p)) = &self.player
-            && !p.empty()
-        {
-            if p.is_paused() {
-                p.play()
-            } else {
-                p.pause()
+    fn new(
+        song: Timeline,
+        audio: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let mut transport = Transport::new(song.seconds, audio);
+        let mut error = None;
+        if transport.attached() {
+            match transport.load() {
+                Ok(source) => {
+                    let job = cx
+                        .background_executor()
+                        .spawn(async move { waveform(source) });
+                    cx.spawn(async move |this, cx| {
+                        let peaks = job.await;
+                        let _ = this.update(cx, |v, cx| {
+                            v.peaks = Rc::new(peaks);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                Err(e) => error = Some(e.to_string()),
             }
-            return Ok(());
         }
-        let file = File::open(self.audio.as_ref().context("no preview")?)?;
-        let device = DeviceSinkBuilder::open_default_sink()?;
-        let player = rodio::play(device.mixer(), BufReader::new(file))?;
-        self.player = Some((device, player));
-        Ok(())
+        Self {
+            song,
+            transport,
+            error,
+            peaks: Rc::default(),
+            focus,
+        }
     }
+
+    fn command(&mut self, command: Command, cx: &mut Context<Self>) {
+        if self.transport.dragging() {
+            return;
+        }
+        let result = match command {
+            Command::Toggle if self.transport.attached() => self.transport.toggle(),
+            Command::Toggle => return,
+            Command::Reset => {
+                self.transport.reset();
+                Ok(())
+            }
+            Command::Jump(delta) => self.transport.jump(delta),
+        };
+        self.error = result.err().map(|e| e.to_string());
+        cx.notify();
+    }
+
+    fn button(
+        &self,
+        caption: &'static str,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let primary = matches!(command, Command::Toggle);
+        div()
+            .id(caption)
+            .cursor_pointer()
+            .flex()
+            .justify_center()
+            .items_center()
+            .w(px(if primary { 78. } else { 60. }))
+            .h(px(34.))
+            .rounded_md()
+            .text_size(px(13.))
+            .bg(rgb(if primary { COLORS[0] } else { EDGE }))
+            .text_color(rgb(if primary { 0x102c26 } else { 0xe2e7ee }))
+            .hover(move |d| d.bg(rgb(if primary { 0x93ecd1 } else { 0x414754 })))
+            .child(caption)
+            .on_click(cx.listener(move |v, _, window, cx| {
+                window.focus(&v.focus, cx);
+                v.command(command, cx);
+            }))
+    }
+
+    fn span(&self) -> f32 {
+        self.song.seconds.max(self.transport.duration).max(0.001)
+    }
+
+    fn at(&self, x: Pixels, window: &Window) -> f32 {
+        seek_seconds(
+            f32::from(x) - SIDEBAR,
+            f32::from(window.viewport_size().width) - SIDEBAR,
+            self.span(),
+        )
+    }
+
+    fn start_drag(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.transport.begin_drag(self.at(e.position.x, window));
+        cx.notify();
+    }
+
+    fn move_drag(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.transport.dragging() && e.pressed_button == Some(MouseButton::Left) {
+            self.transport.drag_to(self.at(e.position.x, window));
+            cx.notify();
+        }
+    }
+
+    fn finish_drag(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.transport.dragging() {
+            self.transport.drag_to(self.at(e.position.x, window));
+            self.error = self.transport.release().err().map(|e| e.to_string());
+            cx.notify();
+        }
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let mods = &e.keystroke.modifiers;
+        if mods.platform || mods.control || mods.alt {
+            return;
+        }
+        let step = if mods.shift { 1. } else { 5. };
+        let action = match e.keystroke.key.as_str() {
+            "space" if !e.is_held => Command::Toggle,
+            "left" => Command::Jump(-step),
+            "right" => Command::Jump(step),
+            "home" => Command::Reset,
+            _ => return,
+        };
+        self.command(action, cx);
+        cx.stop_propagation();
+    }
+
+    fn overview(&self, span: f32, time: f32, width: f32, cx: &mut Context<Self>) -> Div {
+        let peaks = self.peaks.clone();
+        let ratio = self.transport.duration / span;
+        let fraction = time / span;
+        let graph = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let width = f32::from(bounds.size.width);
+                let center = bounds.origin.y + bounds.size.height * 0.5;
+                let bars = (width * ratio / 3.) as usize;
+                for n in 0..bars {
+                    let slice = &peaks[n * peaks.len() / bars..(n + 1) * peaks.len() / bars];
+                    let level = slice.iter().copied().fold(0_f32, f32::max);
+                    let height = px((level.sqrt() * 40.).max(2.));
+                    let x = px(n as f32 * 3.);
+                    let color = if x < bounds.size.width * fraction {
+                        COLORS[0]
+                    } else {
+                        0x62778a
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.origin.x + x, center - height * 0.5),
+                            size(px(2.), height),
+                        ),
+                        rgb(color),
+                    ));
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        div()
+            .relative()
+            .flex_1()
+            .h_full()
+            .cursor_pointer()
+            .bg(rgb(0x181c23))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::start_drag))
+            .child(div().relative().h(px(46.)).child(graph))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(4.))
+                    .bg(rgb(EDGE))
+                    .child(div().h_full().w(relative(fraction)).bg(rgb(COLORS[0])))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-4.))
+                            .left(relative(fraction))
+                            .ml(px(-6.))
+                            .size(px(12.))
+                            .rounded_full()
+                            .bg(rgb(COLORS[0])),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .mt_2()
+                    .h(px(24.))
+                    .child(grid(span, width, true)),
+            )
+            .child(head(fraction))
+    }
+}
+
+fn head(fraction: f32) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .left(relative(fraction))
+        .ml(px(if fraction >= 1. { -2. } else { 0. }))
+        .w(px(2.))
+        .h_full()
+        .bg(rgb(COLORS[0]))
 }
 
 fn label(text: impl Into<SharedString>, color: u32) -> Div {
@@ -43,21 +245,18 @@ fn label(text: impl Into<SharedString>, color: u32) -> Div {
         .child(text.into())
 }
 
-fn grid(seconds: f32, ruler: bool) -> Div {
-    let step = (seconds / 10.).ceil().max(1.);
+fn grid(seconds: f32, width: f32, ruler: bool) -> Div {
+    let step = ruler_step(seconds, width);
     let mut layer = div().absolute().size_full();
-    for i in 0..=10 {
-        let s = step * i as f32;
-        if s >= seconds {
-            break;
-        }
+    for i in 0..(seconds / step as f32).ceil() as u32 {
+        let s = (step * i) as f32;
         let mut mark = div()
             .absolute()
             .left(relative(s / seconds))
             .h_full()
             .border_l_1()
             .border_color(rgb(EDGE));
-        if ruler {
+        if ruler && (1. - s / seconds) * width > 50. {
             mark =
                 mark.child(label(format!("{}:{:02}", s as u32 / 60, s as u32 % 60), MUTED).ml_2());
         }
@@ -68,60 +267,50 @@ fn grid(seconds: f32, ruler: bool) -> Div {
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let playing = self
-            .player
-            .as_ref()
-            .is_some_and(|(_, p)| !p.is_paused() && !p.empty());
+        let playing = self.transport.playing();
         if playing {
             window.request_animation_frame();
         }
-        let time = self
-            .player
-            .as_ref()
-            .map_or(0., |(_, p)| p.get_pos().as_secs_f32());
+        let time = self.transport.time();
         let song = &self.song;
-        let span = song.seconds.ceil().max(1.);
-        let mut controls = div().flex().items_center().gap_3();
-        if self.audio.is_some() {
-            controls = controls
-                .child(label(
-                    format!("{:02}:{:05.2}", time as u32 / 60, time % 60.),
-                    0xe1e6ed,
-                ))
-                .child(
-                    div()
-                        .id("stop")
-                        .cursor_pointer()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(rgb(EDGE))
-                        .hover(|d| d.bg(rgb(0x414754)))
-                        .child("Reset")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.player = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .id("play")
-                        .cursor_pointer()
-                        .px_5()
-                        .py_2()
-                        .rounded_md()
-                        .bg(rgb(COLORS[0]))
-                        .text_color(rgb(0x102c26))
-                        .hover(|d| d.bg(rgb(0x93ecd1)))
-                        .child(if playing { "Pause" } else { "Play" })
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.error = v.play().err().map(|e| e.to_string());
-                            cx.notify();
-                        })),
-                );
+        let span = self.span();
+        let width = f32::from(window.viewport_size().width) - SIDEBAR;
+        let hint = if self.transport.attached() {
+            "Read only     ·     Click or drag to seek      /      Space   Play or pause      /      ← →   5 s      /      Shift + ← →   1 s"
         } else {
-            controls = controls.child(label("No preview attached", MUTED));
+            "Read only     ·     No preview attached     /     Click or drag to inspect the timeline"
+        };
+        let overview = self.overview(span, time, width, cx);
+        let overview_title = if self.transport.attached() {
+            "MIX PREVIEW"
+        } else {
+            "SCORE ONLY"
+        };
+        let mut controls = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_shrink_0()
+            .child(
+                label(clock(time), COLORS[0])
+                    .text_size(px(17.))
+                    .font_family("Menlo"),
+            )
+            .child(
+                label(format!("/ {}", clock(self.transport.duration)), MUTED)
+                    .font_family("Menlo")
+                    .mr_2(),
+            )
+            .child(self.button("Reset", Command::Reset, cx))
+            .child(self.button("−5 s", Command::Jump(-5.), cx));
+        if self.transport.attached() {
+            controls = controls.child(self.button(
+                if playing { "Pause" } else { "Play" },
+                Command::Toggle,
+                cx,
+            ));
         }
+        let controls = controls.child(self.button("+5 s", Command::Jump(5.), cx));
         let mut list = div().id("lanes").flex_1().overflow_y_scroll();
         for (i, lane) in song.lanes.iter().enumerate() {
             let color = COLORS[i % COLORS.len()];
@@ -131,7 +320,7 @@ impl Render for Viewer {
                 .h_full()
                 .overflow_hidden()
                 .bg(rgb(0x1b1e25))
-                .child(grid(span, false));
+                .child(grid(span, width, false));
             for item in &lane.items {
                 let block = div()
                     .absolute()
@@ -149,16 +338,10 @@ impl Render for Viewer {
                     block.top(relative(0.12)).h(relative(0.76)).opacity(0.32)
                 });
             }
-            if time > 0. {
-                roll = roll.child(
-                    div()
-                        .absolute()
-                        .left(relative(time / span))
-                        .w(px(1.))
-                        .h_full()
-                        .bg(rgb(0xffffff)),
-                );
-            }
+            roll = roll
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::start_drag))
+                .child(head(time / span));
             list = list.child(
                 div()
                     .flex()
@@ -167,7 +350,8 @@ impl Render for Viewer {
                     .border_color(rgb(EDGE))
                     .child(
                         div()
-                            .w(px(205.))
+                            .w(px(SIDEBAR))
+                            .flex_shrink_0()
                             .flex()
                             .flex_col()
                             .justify_center()
@@ -192,6 +376,11 @@ impl Render for Viewer {
             .flex()
             .flex_col()
             .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(Self::move_drag))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_drag))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_drag))
             .bg(rgb(0x13161c))
             .text_color(rgb(0xeff1f5))
             .text_size(px(14.))
@@ -201,36 +390,44 @@ impl Render for Viewer {
                     .items_center()
                     .justify_between()
                     .px_6()
-                    .py_5()
+                    .py_4()
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_2()
+                            .min_w_0()
+                            .mr_4()
+                            .gap_1()
                             .child(label("AGENT DAW    /    REVIEW", COLORS[0]))
-                            .child(div().text_size(px(24.)).child(song.name.clone())),
+                            .child(div().truncate().text_size(px(21.)).child(song.name.clone())),
                     )
                     .child(controls),
             )
             .child(
                 div()
-                    .h(px(32.))
+                    .h(px(84.))
+                    .flex_shrink_0()
                     .flex()
-                    .border_b_1()
+                    .border_y_1()
                     .border_color(rgb(EDGE))
                     .child(
-                        label(format!("{} TRACKS", song.lanes.len()), MUTED)
-                            .w(px(205.))
-                            .pl_5(),
+                        div()
+                            .w(px(SIDEBAR))
+                            .flex_shrink_0()
+                            .pl_5()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .gap_2()
+                            .child(label(overview_title, COLORS[0]))
+                            .child(label(format!("{} tracks", song.lanes.len()), MUTED)),
                     )
-                    .child(div().relative().flex_1().h_full().child(grid(span, true))),
+                    .child(overview),
             )
             .child(list)
             .child(
                 label(
-                    self.error.clone().unwrap_or_else(|| {
-                        format!("Read only     /     {:.2} s     /     48 kHz", song.seconds)
-                    }),
+                    self.error.clone().unwrap_or_else(|| hint.to_owned()),
                     if self.error.is_some() {
                         0xfc927f
                     } else {
@@ -268,19 +465,15 @@ fn main() -> Result<()> {
                     size(px(1080.), px(640.)),
                     cx,
                 ))),
+                window_min_size: Some(size(px(720.), px(400.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Agent DAW".into()),
+                    title: Some(format!("{} — Agent DAW", song.name).into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, move |_, cx| {
-                cx.new(|_| Viewer {
-                    song,
-                    audio,
-                    player: None,
-                    error: None,
-                })
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| Viewer::new(song, audio, window, cx))
             })
             .detach_and_log_err(cx);
             cx.activate(true);
