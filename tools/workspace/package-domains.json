@@ -1,0 +1,16 @@
+{
+  "sdk": [
+    "daw-contract",
+    "daw-core",
+    "daw-project",
+    "daw-host",
+    "daw-engine",
+    "daw-observe",
+    "daw-sdk",
+    "daw-runtime"
+  ],
+  "viewer": [
+    "daw-viewer-core",
+    "daw-viewer"
+  ]
+}

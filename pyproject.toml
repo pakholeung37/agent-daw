@@ -1,0 +1,11 @@
+[project]
+name = "agent-daw-dev"
+version = "0.1.0"
+requires-python = ">=3.14,<3.15"
+dependencies = ["agent-daw"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+agent-daw = { path = "crates/daw-python", editable = true }

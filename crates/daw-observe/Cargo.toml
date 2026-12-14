@@ -1,0 +1,11 @@
+[package]
+name = "daw-observe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+daw-core.workspace = true
+daw-contract.workspace = true
+serde.workspace = true
