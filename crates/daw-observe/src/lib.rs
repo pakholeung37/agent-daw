@@ -74,3 +74,6 @@ pub fn inspect(p: &Project) -> Summary {
         tracks,
     }
 }
+
+mod diagnostics;
+pub use diagnostics::{Diagnosis, diagnose};

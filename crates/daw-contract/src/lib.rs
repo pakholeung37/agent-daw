@@ -229,6 +229,9 @@ pub enum Request {
     Inspect {
         project: Option<Project>,
     },
+    Diagnose {
+        project: Option<Project>,
+    },
     ExportMidi {
         project: Option<Project>,
         path: PathBuf,
@@ -238,5 +241,8 @@ pub enum Request {
         path: PathBuf,
         soundfont: Option<PathBuf>,
         track: Option<String>,
+        tracks: Option<Vec<String>>,
+        start: Option<f64>,
+        end: Option<f64>,
     },
 }

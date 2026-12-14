@@ -22,6 +22,41 @@ uv run --locked python tools/dev.py review --sf2 /path/to/bank.sf2
 cargo run --locked -p daw-viewer -- song.daw.json mix.wav
 ```
 
+## 按段修改、试听和比较
+
+在仓库根目录用 `uv sync --locked` 安装开发依赖。单独使用 Python 包时，音频分析依赖可通过 `agent-daw[analysis]` 安装。常规编辑与渲染不会导入分析库。[迭代计划](docs/plans/iteration.md)列出了已覆盖的场景和后续验收条件。
+
+下面的例子使用已有工程的轨道 ID。命令会更新 `target/comparison/preview.wav` 和 `report.json`，省略 `--tracks` 可试听完整混音。选轨与整曲参考对比时，电平差包含未选声部的影响。
+
+```sh
+uv run --locked python examples/compare.py song.daw.json reference.wav --start 90 --end 110 --tracks cello violin
+```
+
+```python
+import agent_daw as daw
+
+with daw.local() as session:
+    session.open("song.daw.json")
+    draft = session.begin()
+    clock = draft.time
+    track = draft.track("cello")
+    for note in track.notes(clock.seconds_to_ticks(90), clock.seconds_to_ticks(110)):
+        note["velocity"] = max(1, note["velocity"] - 3)
+    print(draft.diagnose()["issues"])
+    print(draft.render("preview.wav", start=90, end=110))
+    result = draft.compare_audio("reference.wav", "preview.wav", start=90, candidate_start=0)
+    print(result["delta"]["integrated_lufs"])
+    # 满意后再调用 draft.commit() 和 session.save("new.daw.json")
+```
+
+- `draft.time` 是当前速度表快照。修改速度或 PPQ 后重新取值。支持 `ticks_to_seconds`、`seconds_to_ticks` 和按四分音符计算的 `beats_to_ticks`。时间换回 tick 四舍五入。
+- `track.midi_clip(id)` 取回已有片段。`track.notes(start, end, key_range=(48, 72))` 按工程绝对 tick 筛选起音，左闭右开，音高上下限均包含。返回可直接修改的原事件字典，其中 tick 保持片段相对时间。
+- `clip.note(0, "C#4", 960, 90)` 接受数字或音名，C4 为 60。`clip.cc_curve(11, [(0, 40), (960, 110), (1920, 60)], resolution=24)` 在端点间线性插值，步长单位为 tick，保留原有事件。`transpose(12)` 移调，`shift(480)` 移动片段内全部事件，`scale_velocity(0.85)` 缩放音符力度并限制在 1 到 127。
+- `diagnose()` 先执行工程格式校验。合法工程上的重叠、重复音、短于 10 毫秒的音、同刻 CC 冲突、零增益、旁路、缺少外部 SoundFont 和文件问题以结构化条目返回。无自动改写。只检查直接文件引用，映射中的嵌套采样仍由原生宿主加载验证。
+- `render` 的 `start` 和 `end` 使用秒，按 48 kHz 四舍五入到帧，左闭右开，结束处最多到选中轨道含尾音的自然终点。传单个 `track` 或多个 `tracks`，未知或重复的 ID 会报错。选中轨道从头演算以保留控制器、延音和效果器状态，切点前的声音不计入报告。返回 `start_frame`、实际帧数、总线与各轨增益声像处理后的峰值、RMS 和超幅样本数。单轨超幅仅表示浮点信号超过 1，最终 WAV 是否削波以总线为准。
+- `analyze(path, start=0, end=None, window=0.5, silence_db=-60)` 在 Python 客户端读取本地单声道或双声道音频，采样率至少 8 kHz。返回采样峰值、RMS、整体 LUFS、响度范围、左右声道相关性、侧声道与总 RMS 之比、分频段功率占比、逐窗电平与连续静音段。采样峰值不代表真峰值。静音及不适用的量返回 `None`，整体响度至少需要 400 毫秒，响度范围至少需要 3 秒。
+- `compare_audio` 使用双方共同可用的时长，`delta` 是候选减参考。比较两个完整文件时起点默认相同。比较整曲与截取的试听时可指定 `candidate_start=0`。不自动对齐节拍或匹配响度。分析在内存中读取所选区间，长录音宜按段处理。
+
 ## 查找、试听和选用乐器
 
 在 macOS 上用 Apple AUSampler 加载 GarageBand 和 Logic 共享库的 EXS。首次使用或修改原生代码后构建独立宿主。已安装对应钢琴包的机器可以按名称打开只读审阅窗口。

@@ -49,6 +49,20 @@ class SfzPlayback(unittest.TestCase):
         self.c = self.t.midi()
         self.c.note(21, 60, 200, 110)  # frame 525, inside the second block
 
+    def test_range_replays_sustained_note_and_controllers(self):
+        self.c.cc(1, 11, 95)
+        self.c.bend(40, 240)
+        self.c.cc(48, 64, 127)
+        self.c.cc(330, 64, 0)
+        self.d.render(self.wav)
+        with wave.open(str(self.wav)) as w:
+            w.setpos(2603)
+            expected = w.readframes(4100)
+        stats = self.d.render(self.wav, start=2603/48000, end=6703/48000)
+        self.assertGreater(stats["peak"], 0)
+        with wave.open(str(self.wav)) as w:
+            self.assertEqual(w.readframes(w.getnframes()), expected)
+
     def test_inspect_timing_bypass_and_reopen(self):
         info = self.session.describe_sfz(self.map)
         self.assertEqual(info["regions"], 1)

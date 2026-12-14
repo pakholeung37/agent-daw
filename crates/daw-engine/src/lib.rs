@@ -142,33 +142,99 @@ impl Lane<'_> {
         Ok(())
     }
 
-    fn mix(&mut self, at: u64, mix: &mut [[f32; 2]]) -> Result<()> {
+    fn mix(
+        &mut self,
+        at: u64,
+        mix: &mut [[f32; 2]],
+        keep: std::ops::Range<usize>,
+        meter: &mut Meter,
+    ) -> Result<()> {
         let n = mix.len();
         let mut raw = [[0.; 2]; BLOCK];
         self.source(at, &mut raw[..n])?;
         let t = self.track;
-        for i in 0..n {
-            mix[i][0] += raw[i][0] * (t.gain * (1. - t.pan.max(0.))) as f32;
-            mix[i][1] += raw[i][1] * (t.gain * (1. + t.pan.min(0.))) as f32;
+        let gains = [
+            (t.gain * (1. - t.pan.max(0.))) as f32,
+            (t.gain * (1. + t.pan.min(0.))) as f32,
+        ];
+        for i in keep {
+            for (ch, gain) in gains.iter().enumerate() {
+                let v = raw[i][ch] * gain;
+                meter.add(v)?;
+                mix[i][ch] += v;
+            }
         }
         Ok(())
     }
 }
 
+#[derive(Default)]
+pub struct Meter {
+    pub peak: f32,
+    pub clipped_samples: u64,
+    sum: f64,
+}
+impl Meter {
+    fn add(&mut self, v: f32) -> Result<()> {
+        ensure!(v.is_finite(), "non-finite audio sample");
+        self.peak = self.peak.max(v.abs());
+        self.sum += f64::from(v).powi(2);
+        self.clipped_samples += u64::from(v.abs() > 1.);
+        Ok(())
+    }
+    pub fn rms(&self, frames: u64) -> f64 {
+        (self.sum / (2 * frames) as f64).sqrt()
+    }
+}
 pub struct Report {
     pub frames: u64,
+    pub start_frame: u64,
+    pub tracks: Vec<(String, Meter)>,
     pub peak: f32,
     pub rms: f64,
     pub clipped_samples: u64,
 }
 
 pub fn render(p: &Project, path: &Path, sf2: Option<&Path>, solo: Option<&str>) -> Result<Report> {
+    let ids = solo.map(|id| [id.to_owned()]);
+    render_range(p, path, sf2, ids.as_ref().map(|v| v.as_slice()), 0., None)
+}
+
+/// Render a half-open interval in seconds. Replay from zero to preserve instrument and FX state.
+pub fn render_range(
+    p: &Project,
+    path: &Path,
+    sf2: Option<&Path>,
+    tracks: Option<&[String]>,
+    start: f64,
+    end: Option<f64>,
+) -> Result<Report> {
     validate(p)?;
+    let to_frame = |seconds: f64| -> Result<u64> {
+        ensure!(
+            seconds.is_finite() && seconds >= 0.,
+            "render time must be finite and non-negative"
+        );
+        Ok((seconds * f64::from(RATE)).round() as u64)
+    };
+    let start = to_frame(start)?;
+    let stop = end.map(to_frame).transpose()?;
+    ensure!(stop.is_none_or(|end| end > start), "empty render range");
+    if let Some(ids) = tracks {
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            ensure!(seen.insert(id), "duplicate track {id}");
+            ensure!(
+                p.tracks.iter().any(|t| &t.id == id),
+                "no matching tracks for {id}"
+            );
+        }
+    }
     let mut banks = std::collections::HashMap::new();
     let mut lanes = vec![];
     let mut frames = 0;
     for t in &p.tracks {
-        if solo.is_some_and(|id| t.id != id) {
+        if tracks.is_some_and(|ids| !ids.contains(&t.id)) {
             continue;
         }
         let events: VecDeque<_> = messages(t)
@@ -228,8 +294,16 @@ pub fn render(p: &Project, path: &Path, sf2: Option<&Path>, solo: Option<&str>) 
         });
     }
     ensure!(!lanes.is_empty(), "no matching tracks");
+    let end = stop.unwrap_or(frames).min(frames);
     ensure!(
-        frames > 0 && frames <= (u64::from(u32::MAX) - 100) / 4,
+        start < end,
+        "empty render range or start past selected tracks"
+    );
+    // Keep the same block boundaries as full renders, even at the right cut.
+    let process_end = frames.min(end.next_multiple_of(BLOCK as u64));
+    let frames = end - start;
+    ensure!(
+        process_end <= (u64::from(u32::MAX) - 100) / 4,
         "empty render or WAV too large"
     );
     let tempos: Vec<_> = p
@@ -238,7 +312,7 @@ pub fn render(p: &Project, path: &Path, sf2: Option<&Path>, solo: Option<&str>) 
         .map(|t| [frame(p, t.tick), u64::from(t.us_per_quarter)])
         .collect();
     for lane in &mut lanes {
-        lane.process(frames, &tempos)
+        lane.process(process_end, &tempos)
             .with_context(|| format!("processing track {}", lane.track.id))?;
     }
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
@@ -249,20 +323,21 @@ pub fn render(p: &Project, path: &Path, sf2: Option<&Path>, solo: Option<&str>) 
         sample_format: SampleFormat::Int,
     };
     let mut writer = WavWriter::new(std::io::BufWriter::new(temp.as_file_mut()), spec)?;
-    let mut sum = 0.;
-    let mut peak = 0f32;
-    let mut clipped_samples = 0;
-    for at in (0..frames).step_by(BLOCK) {
+    let mut total = Meter::default();
+    let mut meters: Vec<_> = lanes
+        .iter()
+        .map(|l| (l.track.id.clone(), Meter::default()))
+        .collect();
+    for at in (0..process_end).step_by(BLOCK) {
         let mut buf = [[0.; 2]; BLOCK];
-        let out = &mut buf[..BLOCK.min((frames - at) as usize)];
-        for lane in &mut lanes {
-            lane.mix(at, out)?;
+        let n = BLOCK.min((process_end - at) as usize);
+        let out = &mut buf[..n];
+        let keep = (start.saturating_sub(at) as usize).min(n)..((end - at) as usize).min(n);
+        for (lane, (_, meter)) in lanes.iter_mut().zip(&mut meters) {
+            lane.mix(at, out, keep.clone(), meter)?;
         }
-        for &v in out.as_flattened().iter() {
-            ensure!(v.is_finite(), "non-finite audio sample");
-            peak = peak.max(v.abs());
-            sum += f64::from(v).powi(2);
-            clipped_samples += u64::from(v.abs() > 1.);
+        for &v in out[keep].as_flattened() {
+            total.add(v)?;
             writer.write_sample((v.clamp(-1., 1.) * 32767.).round() as i16)?;
         }
     }
@@ -270,8 +345,10 @@ pub fn render(p: &Project, path: &Path, sf2: Option<&Path>, solo: Option<&str>) 
     temp.persist(path)?;
     Ok(Report {
         frames,
-        peak,
-        rms: (sum / (2 * frames) as f64).sqrt(),
-        clipped_samples,
+        start_frame: start,
+        tracks: meters,
+        peak: total.peak,
+        rms: total.rms(frames),
+        clipped_samples: total.clipped_samples,
     })
 }

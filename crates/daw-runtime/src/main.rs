@@ -77,6 +77,12 @@ fn execute(session: &Mutex<Session>, request: Request) -> Result<Value> {
             daw_core::validate(p)?;
             json!(daw_observe::inspect(p))
         }
+        Diagnose { project } => {
+            drop(s);
+            let p = project.as_ref().unwrap_or(&snapshot);
+            daw_core::validate(p)?;
+            serde_json::to_value(daw_observe::diagnose(p))?
+        }
         ExportMidi { path, project } => {
             drop(s);
             daw_project::export_midi(project.as_ref().unwrap_or(&snapshot), &path)?;
@@ -87,15 +93,47 @@ fn execute(session: &Mutex<Session>, request: Request) -> Result<Value> {
             soundfont,
             project,
             track,
+            tracks,
+            start,
+            end,
         } => {
             drop(s);
             let p = project.as_ref().unwrap_or(&snapshot);
-            let report = daw_engine::render(p, &path, soundfont.as_deref(), track.as_deref())?;
-            json!({"path":path,"sample_rate":daw_core::RATE,"frames":report.frames,
-                   "peak":report.peak,"rms":report.rms,"clipped_samples":report.clipped_samples})
+            ensure!(
+                track.is_none() || tracks.is_none(),
+                "specify track or tracks, not both"
+            );
+            let tracks = tracks.or_else(|| track.map(|id| vec![id]));
+            let report = daw_engine::render_range(
+                p,
+                &path,
+                soundfont.as_deref(),
+                tracks.as_deref(),
+                start.unwrap_or(0.),
+                end,
+            )?;
+            render_report(&path, report)
         }
     };
     Ok(result)
+}
+
+fn render_report(path: &std::path::Path, report: daw_engine::Report) -> Value {
+    let mut tracks = Vec::with_capacity(report.tracks.len());
+    for (id, meter) in report.tracks {
+        tracks.push(json!({
+            "id": id,
+            "peak": meter.peak,
+            "rms": meter.rms(report.frames),
+            "clipped_samples": meter.clipped_samples,
+        }));
+    }
+    json!({
+        "path": path, "sample_rate": daw_core::RATE,
+        "frames": report.frames, "start_frame": report.start_frame,
+        "tracks": tracks, "peak": report.peak,
+        "rms": report.rms, "clipped_samples": report.clipped_samples,
+    })
 }
 
 fn serve(input: impl BufRead, mut output: impl Write, session: &Mutex<Session>) -> Result<()> {

@@ -9,3 +9,6 @@ package = false
 
 [tool.uv.sources]
 agent-daw = { path = "crates/daw-python", editable = true }
+
+[dependency-groups]
+dev = ["agent-daw[analysis]"]

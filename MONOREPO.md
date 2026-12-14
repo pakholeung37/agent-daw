@@ -8,11 +8,11 @@ All Rust packages live directly under `crates/` in one Cargo workspace. The pure
 | Model | daw-core | Technical constraints, tempo integration and ordered events |
 | Storage | daw-project | Atomic native saves, MIDI file adapters using midly |
 | Instruments | daw-host | Instrument catalog, SF2 presets through RustySynth, SFZ through sfizz, EXS through macOS AUSampler and native plugin isolation |
-| Audio | daw-engine | Block scheduling, WAV clips through hound, offline instrument and insert routing, mixes and stems |
+| Audio | daw-engine | Block scheduling, WAV clips through hound, offline instrument and insert routing, range renders, grouped stems and meters |
 | Publication | daw-sdk | Snapshot ownership, revision checks and history |
 | Services | daw-runtime | Stdio and Unix connections, request dispatch |
-| Services | daw-observe | Read-only event counts, ranges and frame lengths |
-| Clients | daw-python | Python transport, editable draft data and convenience operations |
+| Services | daw-observe | Read-only project diagnostics, event counts, ranges and frame lengths |
+| Clients | daw-python | Python transport, editable draft data, tempo and MIDI helpers, optional local audio measurement |
 | Clients | daw-viewer-core | Platform-independent timeline projection |
 | Clients | daw-viewer | GPUI Kit desktop review and rodio playback |
 

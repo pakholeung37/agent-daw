@@ -1,4 +1,4 @@
-"""Low-level tools for an Agent DAW runtime. All times are integer ticks."""
+"""Low-level tools for an Agent DAW runtime. Event times are ticks. Render bounds are seconds."""
 
 import json
 import os
@@ -9,6 +9,8 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
+
+from .editing import MidiClip, TimeMap, midi_key
 
 
 class DawError(RuntimeError):
@@ -21,28 +23,6 @@ def _path(value):
 
 def _id(value):
     return uuid4().hex if value is None else value
-
-
-class MidiClip:
-    def __init__(self, data):
-        self.data = data
-
-    def _event(self, kind, tick, **fields):
-        event = dict(kind=kind, tick=tick, **fields)
-        self.data["events"].append(event)
-        return event
-
-    def note(self, tick: int, key: int, duration: int, velocity: int):
-        return self._event("note", tick, key=key, duration=duration, velocity=velocity)
-
-    def cc(self, tick: int, controller: int, value: int):
-        return self._event("cc", tick, controller=controller, value=value)
-
-    def program(self, tick: int, program: int):
-        return self._event("program", tick, program=program)
-
-    def bend(self, tick: int, value: int):
-        return self._event("bend", tick, value=value)
 
 
 def plugin(id: str, *, parameters=None, state=None, bypass=False):
@@ -106,6 +86,30 @@ class Track:
         self.data["clips"].append(clip)
         return MidiClip(clip)
 
+    def midi_clip(self, id) -> MidiClip:
+        for clip in self.data["clips"]:
+            if clip["kind"] == "midi" and clip["id"] == id:
+                return MidiClip(clip)
+        raise KeyError(id)
+
+    def notes(self, start=0, end=None, *, key_range=(0, 127)):
+        """Live event dictionaries sorted by onset in [start, end) project ticks.
+
+        Key bounds are inclusive. Each dictionary retains its clip-relative tick.
+        """
+        low, high = key_range
+        matches = []
+        for clip in self.data["clips"]:
+            if clip["kind"] != "midi":
+                continue
+            for e in clip["events"]:
+                if e["kind"] == "note" and low <= e["key"] <= high:
+                    at = clip["start"] + e["tick"]
+                    if start <= at and (end is None or at < end):
+                        matches.append((at, e))
+        matches.sort(key=lambda pair: pair[0])
+        return [e for _, e in matches]
+
     def audio(self, path, start, frames, *, offset_frames=0, id=None):
         clip = dict(kind="audio", id=_id(id), path=_path(path), start=start,
                     frames=frames, offset_frames=offset_frames)
@@ -114,15 +118,34 @@ class Track:
 
 
 class Source:
+    @staticmethod
+    def analyze(path, **options):
+        """Measure a local file. Requires the optional analysis extra."""
+        from .analysis import analyze
+        return analyze(path, **options)
+
+    @staticmethod
+    def compare_audio(reference, candidate, **options):
+        """Compare the common interval of two local files, candidate minus reference."""
+        from .analysis import compare_audio
+        return compare_audio(reference, candidate, **options)
+
     def inspect(self):
         return self._read("inspect")
+
+    def diagnose(self):
+        """Check event and file references without instantiating any instruments."""
+        return self._read("diagnose")
 
     def export_midi(self, path):
         return self._read("export_midi", path=_path(path))
 
-    def render(self, path, *, soundfont=None, track=None):
-        """Mix or isolate one track by id. Return peak, RMS and clipping counts."""
+    def render(self, path, *, soundfont=None, track=None, tracks=None, start=None, end=None):
+        """Render selected tracks over [start, end) seconds, replaying all prior state."""
+        if isinstance(tracks, str):
+            raise TypeError("Pass track=id or tracks=[id, ...]")
         return self._read("render", path=_path(path), track=track,
+                          tracks=list(tracks) if tracks is not None else None, start=start, end=end,
                           soundfont=_path(soundfont) if soundfont is not None else None)
 
 
@@ -136,6 +159,10 @@ class Draft(Source):
 
     def _read(self, op, **fields):
         return self.session.request(op, project=self.project, **fields)
+
+    @property
+    def time(self):
+        return TimeMap(self.project)
 
     def add_track(self, name, channel=0, *, gain=1.0, pan=0.0, id=None) -> Track:
         track = dict(id=_id(id), name=name, channel=channel,
